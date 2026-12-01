@@ -412,3 +412,12 @@ export function computePublicSummary(
     hotKeywords: matched.length > 0 ? matched.slice(0, 4) : ["多空博弈", "关注定价与孖展"],
   };
 }
+
+/**
+ * Strip legacy emoji prefixes from persisted signal badges (safe for both Server & Client components).
+ */
+export function cleanBadgeText(text: string): string {
+  return text
+    .replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\s]+/u, "")
+    .trim();
+}

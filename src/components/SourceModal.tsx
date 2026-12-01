@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink, X } from "lucide-react";
 import { SerializedOpinion, STANCE_META } from "@/lib/types";
 
@@ -10,7 +12,21 @@ export function SourceModal({
   opinion: SerializedOpinion | null;
   onClose: () => void;
 }) {
-  if (!opinion) return null;
+  useEffect(() => {
+    if (!opinion) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [opinion, onClose]);
+
+  if (!opinion || typeof document === "undefined") return null;
 
   const group = STANCE_META[opinion.stance]?.group ?? "neutral";
   const badgeTone =
@@ -21,63 +37,95 @@ export function SourceModal({
         : "tone-error";
 
   const publishedText = new Date(opinion.publishedAt).toLocaleString("zh-CN", {
+    year: "numeric",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
   });
 
-  return (
+  const modalNode = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{
-        backgroundColor: "color-mix(in srgb, var(--bg) 78%, transparent)",
-        backdropFilter: "blur(4px)",
+        backgroundColor: "color-mix(in srgb, var(--fg) 42%, transparent)",
+        backdropFilter: "blur(6px)",
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-2xl rounded-xl surface-card shadow-2xl overflow-hidden">
+      <div
+        className="w-full max-w-2xl rounded-lg border overflow-hidden animate-sheet"
+        style={{
+          backgroundColor: "var(--card)",
+          borderColor: "var(--border-strong)",
+          boxShadow: "var(--shadow-modal)",
+        }}
+      >
+        {/* Modal Header */}
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          className="px-6 py-4 border-b flex items-start justify-between gap-4"
           style={{ borderColor: "var(--border)" }}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs px-2 py-0.5 rounded border tone-primary font-medium shrink-0">
-              {opinion.kol.platform}
-            </span>
-            <h3 className="font-semibold text-sm truncate">{opinion.title}</h3>
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="px-2 py-0.5 rounded border tone-primary font-medium">
+                {opinion.kol.platform}
+              </span>
+              <span
+                className="font-mono-num"
+                style={{ color: "var(--muted)" }}
+              >
+                {publishedText}
+              </span>
+            </div>
+            <h3 className="font-serif-display font-bold text-base leading-snug">
+              {opinion.title}
+            </h3>
           </div>
           <button
             onClick={onClose}
-            className="w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer hover:opacity-80"
-            style={{ borderColor: "var(--border)" }}
+            aria-label="关闭弹窗"
+            className="w-8 h-8 rounded border flex items-center justify-center shrink-0 cursor-pointer transition-opacity hover:opacity-75"
+            style={{
+              borderColor: "var(--border)",
+              color: "var(--fg-secondary)",
+            }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-5 space-y-4 max-h-[72vh] overflow-y-auto">
+        {/* Modal Body */}
+        <div className="p-6 space-y-5 max-h-[72vh] overflow-y-auto">
+          {/* Author Ledger */}
           <div
-            className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b"
+            className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b"
             style={{ borderColor: "var(--border)" }}
           >
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-3">
               <div
-                className="w-9 h-9 rounded-full border surface-subtle flex items-center justify-center font-bold text-xs"
-                style={{ borderColor: "var(--border)" }}
+                className="w-10 h-10 rounded border surface-subtle flex items-center justify-center font-serif-display font-bold text-sm"
+                style={{
+                  borderColor: "var(--border-strong)",
+                  color: "var(--primary)",
+                }}
               >
                 {opinion.kol.name.slice(0, 2)}
               </div>
               <div>
-                <div className="font-semibold text-sm">{opinion.kol.name}</div>
-                <div className="text-xs" style={{ color: "var(--muted)" }}>
-                  {opinion.kol.platform} · {opinion.kol.followersText} ·{" "}
+                <div className="font-bold text-sm">{opinion.kol.name}</div>
+                <div className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
+                  {opinion.kol.followersText}
+                  <span className="mx-2 opacity-50">|</span>
                   {opinion.kol.totalCalls > 0 ? (
                     <>
-                      历史打新胜率{" "}
-                      <strong style={{ color: "var(--success)" }}>
+                      历史胜率{" "}
+                      <strong
+                        className="font-mono-num"
+                        style={{ color: "var(--success)" }}
+                      >
                         {opinion.kol.winRatePct}%
                       </strong>{" "}
                       ({opinion.kol.winCalls}/{opinion.kol.totalCalls})
@@ -89,23 +137,23 @@ export function SourceModal({
               </div>
             </div>
             <span
-              className={`px-2.5 py-1 rounded-full border text-xs font-semibold ${badgeTone}`}
+              className={`px-2.5 py-1 rounded border text-xs font-semibold ${badgeTone}`}
             >
               标准化评级：{opinion.stanceLabel}
             </span>
           </div>
 
           {opinion.quote && (
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <div
-                className="text-xs font-semibold uppercase tracking-wider"
+                className="text-xs font-semibold"
                 style={{ color: "var(--muted)" }}
               >
                 原文关键段落摘录
               </div>
               <blockquote
-                className="p-3.5 rounded-lg border surface-subtle text-sm leading-relaxed"
-                style={{ borderColor: "var(--border)" }}
+                className="editorial-quote py-1 text-sm leading-relaxed"
+                style={{ color: "var(--fg)" }}
               >
                 {opinion.quote}
               </blockquote>
@@ -113,18 +161,21 @@ export function SourceModal({
           )}
 
           {opinion.summary.length > 0 && (
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <div
-                className="text-xs font-semibold uppercase tracking-wider"
+                className="text-xs font-semibold"
                 style={{ color: "var(--muted)" }}
               >
                 提炼核心论据
               </div>
-              <ul className="space-y-1.5 text-xs leading-relaxed">
+              <ul
+                className="space-y-2 text-[13px] leading-relaxed"
+                style={{ color: "var(--fg-secondary)" }}
+              >
                 {opinion.summary.map((s, idx) => (
-                  <li key={idx} className="flex items-start gap-2">
+                  <li key={idx} className="flex items-start gap-2.5">
                     <span
-                      className="mt-1.5 w-1.5 h-1.5 rounded-full shrink-0"
+                      className="mt-2 w-1.5 h-1.5 rounded-full shrink-0"
                       style={{ backgroundColor: "var(--primary)" }}
                     />
                     <span>{s}</span>
@@ -134,35 +185,53 @@ export function SourceModal({
             </div>
           )}
 
-          <div className="p-3 rounded-lg border tone-primary text-xs space-y-1">
-            <div className="font-semibold">评级标准化归类溯源</div>
-            <div>{opinion.aiExtractNote}</div>
+          <div
+            className="p-3.5 rounded border text-xs space-y-1"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--subtle)",
+            }}
+          >
+            <div className="font-semibold" style={{ color: "var(--fg)" }}>
+              评级标准化归类溯源
+            </div>
+            <div style={{ color: "var(--fg-secondary)" }}>
+              {opinion.aiExtractNote}
+            </div>
           </div>
 
           {opinion.sourceUrl && (
-            <div
-              className="text-xs break-all"
-              style={{ color: "var(--muted)" }}
-            >
-              原始出处链接：<span className="font-mono">{opinion.sourceUrl}</span>
+            <div className="space-y-1 text-xs">
+              <div style={{ color: "var(--muted)" }}>原始出处链接</div>
+              <div
+                className="font-mono-num text-[11px] break-all p-2.5 rounded border surface-subtle"
+                style={{
+                  borderColor: "var(--border)",
+                  color: "var(--fg-secondary)",
+                }}
+              >
+                {opinion.sourceUrl}
+              </div>
             </div>
           )}
         </div>
 
+        {/* Modal Footer */}
         <div
-          className="px-5 py-3 border-t surface-subtle flex flex-wrap items-center justify-between gap-3 text-xs"
+          className="px-6 py-3.5 border-t surface-subtle flex flex-wrap items-center justify-between gap-3 text-xs"
           style={{ borderColor: "var(--border)" }}
         >
           <span style={{ color: "var(--muted)" }}>
-            发布时间：{publishedText} · 快照留存防删帖核验
+            观点快照已留存，点击右侧直达原平台核对全文
           </span>
           <div className="flex items-center gap-2">
             <button
               onClick={onClose}
-              className="px-3 py-1.5 rounded-lg border cursor-pointer hover:opacity-80"
+              className="px-3.5 py-1.5 rounded border cursor-pointer hover:opacity-80"
               style={{
-                borderColor: "var(--border)",
+                borderColor: "var(--border-strong)",
                 backgroundColor: "var(--card)",
+                color: "var(--fg)",
               }}
             >
               关闭
@@ -172,7 +241,7 @@ export function SourceModal({
                 href={opinion.sourceUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-3.5 py-1.5 rounded-lg font-medium inline-flex items-center gap-1.5 hover:opacity-90"
+                className="px-4 py-1.5 rounded font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
                 style={{
                   backgroundColor: "var(--primary)",
                   color: "var(--primary-fg)",
@@ -187,4 +256,6 @@ export function SourceModal({
       </div>
     </div>
   );
+
+  return createPortal(modalNode, document.body);
 }
