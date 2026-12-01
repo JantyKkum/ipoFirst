@@ -66,13 +66,65 @@ export function IpoWorkspaceClient({
   const [calcDays, setCalcDays] = useState(4);
   const [calcFee, setCalcFee] = useState(100);
 
-  // Live Recalculate / Refresh Peers state
+  // Live Recalculate / Refresh Peers / Crawl Opinions / Sync Profile state
   const [recalcLoading, setRecalcLoading] = useState(false);
+  const [crawlingOpinions, setCrawlingOpinions] = useState(false);
+  const [syncingProfile, setSyncingProfile] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   function showToast(msg: string) {
     setToastMsg(msg);
     setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 4000);
+  }
+
+  async function handleCrawlOpinions() {
+    setCrawlingOpinions(true);
+    try {
+      const res = await fetch(`/api/ipos/${ipo.slug}/crawl-opinions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maxItems: 8 }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        item?: SerializedIpo;
+        crawledCount?: number;
+        addedCount?: number;
+        skippedCount?: number;
+      };
+      if (!res.ok) throw new Error(data.error || "抓取失败");
+      if (data.item) setIpo(data.item);
+      showToast(
+        `已从东方财富财富号与公开财经专栏抓取 ${data.crawledCount ?? 0} 篇（新增 ${data.addedCount ?? 0} 篇，去重跳过 ${data.skippedCount ?? 0} 篇）`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "抓取失败");
+    } finally {
+      setCrawlingOpinions(false);
+    }
+  }
+
+  async function handleSyncProfile() {
+    setSyncingProfile(true);
+    try {
+      const res = await fetch(`/api/ipos/${ipo.slug}/sync-profile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ useLlm: true }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        item?: SerializedIpo;
+        synced?: boolean;
+      };
+      if (!res.ok) throw new Error(data.error || "同步失败");
+      if (data.item) setIpo(data.item);
+      showToast("已同步 AAStocks 真实招股书业务、近3年财报及港股同业估值并重算 AI！");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "同步失败");
+    } finally {
+      setSyncingProfile(false);
+    }
   }
 
   async function handleRecalculate(refreshPeers: boolean) {
@@ -778,7 +830,9 @@ export function IpoWorkspaceClient({
                         </div>
                         <div className="flex items-center justify-between text-xs pt-0.5">
                           <span style={{ color: "var(--muted)" }}>
-                            历史胜率 {op.kol.winRatePct}%
+                            {op.kol.totalCalls > 0
+                              ? `历史胜率 ${op.kol.winRatePct}% (${op.kol.winCalls}/${op.kol.totalCalls})`
+                              : "历史胜率：待复盘统计"}
                           </span>
                           <button
                             onClick={() => setActiveOpinion(op)}
@@ -833,16 +887,35 @@ export function IpoWorkspaceClient({
                   </span>
                 ))}
               </div>
-              <Link
-                href={`/admin?tab=opinion&ipo=${ipo.slug}`}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium hover:opacity-90"
-                style={{
-                  backgroundColor: "var(--primary)",
-                  color: "var(--primary-fg)",
-                }}
-              >
-                + 粘贴链接新增大V观点
-              </Link>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleCrawlOpinions}
+                  disabled={crawlingOpinions}
+                  className="px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:opacity-85 disabled:opacity-50"
+                  style={{
+                    borderColor: "var(--primary)",
+                    backgroundColor: "var(--card)",
+                    color: "var(--primary)",
+                  }}
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${crawlingOpinions ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {crawlingOpinions ? "正在抓取公开观点..." : "抓取最新真实大V观点"}
+                  </span>
+                </button>
+                <Link
+                  href={`/admin?tab=opinion&ipo=${ipo.slug}`}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium hover:opacity-90"
+                  style={{
+                    backgroundColor: "var(--primary)",
+                    color: "var(--primary-fg)",
+                  }}
+                >
+                  + 手动粘贴链接收录
+                </Link>
+              </div>
             </div>
           </div>
 
@@ -956,13 +1029,19 @@ export function IpoWorkspaceClient({
                               className="text-xs"
                               style={{ color: "var(--muted)" }}
                             >
-                              粉丝 {op.kol.followersText}
+                              {op.kol.followersText}
                             </span>
                             <span className="text-xs px-2 py-0.5 rounded border tone-muted">
-                              历史胜率{" "}
-                              <strong style={{ color: "var(--success)" }}>
-                                {op.kol.winRatePct}%
-                              </strong>
+                              {op.kol.totalCalls > 0 ? (
+                                <>
+                                  历史胜率{" "}
+                                  <strong style={{ color: "var(--success)" }}>
+                                    {op.kol.winRatePct}%
+                                  </strong>
+                                </>
+                              ) : (
+                                "胜率待复盘统计"
+                              )}
                             </span>
                             {op.isHit !== null && (
                               <span
@@ -1421,21 +1500,37 @@ export function IpoWorkspaceClient({
                     </p>
                   )}
                 </div>
-                {ipo.prospectusUrl && (
-                  <a
-                    href={ipo.prospectusUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-2.5 py-1.5 rounded-lg border text-xs shrink-0 inline-flex items-center gap-1 hover:opacity-80"
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={handleSyncProfile}
+                    disabled={syncingProfile}
+                    className="px-2.5 py-1.5 rounded-lg border text-xs inline-flex items-center gap-1 cursor-pointer hover:opacity-80 disabled:opacity-50"
                     style={{
                       borderColor: "var(--border)",
                       backgroundColor: "var(--subtle)",
                     }}
                   >
-                    <span>招股书原文</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
+                    <RefreshCw
+                      className={`w-3 h-3 ${syncingProfile ? "animate-spin" : ""}`}
+                    />
+                    <span>{syncingProfile ? "同步中..." : "同步AAStocks财报"}</span>
+                  </button>
+                  {ipo.prospectusUrl && (
+                    <a
+                      href={ipo.prospectusUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg border text-xs inline-flex items-center gap-1 hover:opacity-80"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--subtle)",
+                      }}
+                    >
+                      <span>AAStocks 招股页</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
               </div>
 
               {ipo.revenueMix.length > 0 && (
@@ -1559,8 +1654,8 @@ export function IpoWorkspaceClient({
                     >
                       <th className="py-2 px-2 text-left">报告期</th>
                       <th className="py-2 px-2">营收</th>
-                      <th className="py-2 px-2">经调净利</th>
-                      <th className="py-2 px-2">毛利率</th>
+                      <th className="py-2 px-2">归母/经调净利</th>
+                      <th className="py-2 px-2">营运/毛利率</th>
                       <th className="py-2 px-2">经营现金流</th>
                     </tr>
                   </thead>

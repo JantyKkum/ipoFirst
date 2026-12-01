@@ -73,12 +73,18 @@ export function SourceModal({
               <div>
                 <div className="font-semibold text-sm">{opinion.kol.name}</div>
                 <div className="text-xs" style={{ color: "var(--muted)" }}>
-                  {opinion.kol.platform} · 粉丝 {opinion.kol.followersText} ·
-                  历史打新胜率{" "}
-                  <strong style={{ color: "var(--success)" }}>
-                    {opinion.kol.winRatePct}%
-                  </strong>{" "}
-                  ({opinion.kol.winCalls}/{opinion.kol.totalCalls})
+                  {opinion.kol.platform} · {opinion.kol.followersText} ·{" "}
+                  {opinion.kol.totalCalls > 0 ? (
+                    <>
+                      历史打新胜率{" "}
+                      <strong style={{ color: "var(--success)" }}>
+                        {opinion.kol.winRatePct}%
+                      </strong>{" "}
+                      ({opinion.kol.winCalls}/{opinion.kol.totalCalls})
+                    </>
+                  ) : (
+                    <span>历史胜率：待上市复盘统计</span>
+                  )}
                 </div>
               </div>
             </div>

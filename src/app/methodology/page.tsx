@@ -258,20 +258,22 @@ export default async function MethodologyPage() {
                       </span>
                     </td>
                     <td className="py-2 px-2">
-                      {k.winCalls} / {k.totalCalls}
+                      {k.totalCalls > 0 ? `${k.winCalls} / ${k.totalCalls}` : "待结算"}
                     </td>
                     <td
                       className="py-2 px-2 text-right font-bold"
                       style={{
                         color:
-                          k.winRatePct >= 75
-                            ? "var(--success)"
-                            : k.winRatePct >= 65
-                              ? "var(--warning)"
-                              : "var(--error)",
+                          k.totalCalls === 0
+                            ? "var(--muted)"
+                            : k.winRatePct >= 75
+                              ? "var(--success)"
+                              : k.winRatePct >= 65
+                                ? "var(--warning)"
+                                : "var(--error)",
                       }}
                     >
-                      {k.winRatePct}%
+                      {k.totalCalls > 0 ? `${k.winRatePct}%` : "待复盘统计"}
                     </td>
                   </tr>
                 ))}

@@ -9,8 +9,13 @@ import {
   evaluateDivergenceSignal,
   runIndependentQuantModel,
 } from "./ai-quant";
-import { enhanceAiNarrative } from "./llm";
-import { fetchFreeStockQuote } from "./market-data";
+import { enhanceAiNarrative, extractOpinionFromText } from "./llm";
+import {
+  crawlRealPublicOpinions,
+  fetchFreeStockQuote,
+  fetchRealIpoFullProfile,
+  RealIpoFullProfile,
+} from "./market-data";
 import {
   DimScoresRecord,
   RedFlagItem,
@@ -786,6 +791,20 @@ export async function deleteIpoInDb(ipoId: string): Promise<void> {
   ]);
 }
 
+function parsePublishedTimestamp(raw?: number | string | Date): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw.getTime();
+  if (typeof raw === "string" && raw.trim()) {
+    // Handle EastMoney "2026-11-30 18:13:44" as Asia/Shanghai (+08:00)
+    const normalized = raw.includes("T")
+      ? raw
+      : `${raw.trim().replace(" ", "T")}+08:00`;
+    const ts = Date.parse(normalized);
+    if (Number.isFinite(ts)) return ts;
+  }
+  return Date.now();
+}
+
 export async function addOpinionToIpo(
   ipoId: string,
   input: {
@@ -799,13 +818,29 @@ export async function addOpinionToIpo(
     quote: string;
     sourceUrl: string;
     aiExtractNote: string;
+    publishedAt?: number | string | Date;
+    skipDuplicateUrl?: boolean;
+    skipRecalc?: boolean;
   }
-): Promise<{ opinionId: string; item: SerializedIpo | null }> {
+): Promise<{ opinionId: string; skipped?: boolean; item: SerializedIpo | null }> {
   const db = getDb();
   const now = Date.now();
+  const publishedMs = parsePublishedTimestamp(input.publishedAt);
   const stanceLabel = STANCE_META[input.stance].label;
 
-  let kol = await db
+  if (input.skipDuplicateUrl && input.sourceUrl) {
+    const existingOp = await db
+      .prepare(
+        `SELECT "id" FROM "PublicOpinion" WHERE "ipoId" = ? AND "sourceUrl" = ? LIMIT 1`
+      )
+      .bind(ipoId, input.sourceUrl)
+      .first<{ id: string }>();
+    if (existingOp) {
+      return { opinionId: existingOp.id, skipped: true, item: null };
+    }
+  }
+
+  const kol = await db
     .prepare(`SELECT "id" FROM "KolProfile" WHERE "name" = ? AND "platform" = ? LIMIT 1`)
     .bind(input.author, input.platform)
     .first<{ id: string }>();
@@ -821,10 +856,11 @@ export async function addOpinionToIpo(
       .run();
   } else {
     kolId = genId();
+    // Strictly start at 0/0 (no fabricated win rate); real hit rate accrues via listing settlement
     await db
       .prepare(
         `INSERT INTO "KolProfile" ("id", "name", "platform", "followersText", "profileUrl", "totalCalls", "winCalls", "winRatePct", "createdAt", "updatedAt")
-         VALUES (?, ?, ?, ?, ?, 1, 1, 70, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`
       )
       .bind(
         kolId,
@@ -855,14 +891,330 @@ export async function addOpinionToIpo(
       input.quote,
       input.sourceUrl,
       input.aiExtractNote || `已归类为「${stanceLabel}」，可点击原文链接溯源。`,
-      now,
+      publishedMs,
       now,
       now
     )
     .run();
 
+  if (input.skipRecalc) {
+    return { opinionId, item: null };
+  }
+
   const item = await recalculateAndSaveIpo(ipoId);
   return { opinionId, item };
+}
+
+/**
+ * Crawl REAL public KOL & finance-column opinions from EastMoney 财富号 & 公开财经专栏,
+ * deduplicate by sourceUrl, classify into 5 standardized stances, persist to D1,
+ * and refresh divergence signals (AI quant score remains strictly isolated from KOL sentiment).
+ */
+export async function crawlAndSaveRealOpinions(
+  slugOrId: string,
+  options: { maxItems?: number } = {}
+): Promise<{
+  item: SerializedIpo | null;
+  crawledCount: number;
+  addedCount: number;
+  skippedCount: number;
+}> {
+  const row = await findIpoRow(slugOrId);
+  if (!row) {
+    return { item: null, crawledCount: 0, addedCount: 0, skippedCount: 0 };
+  }
+
+  const posts = await crawlRealPublicOpinions(
+    row.slug,
+    row.name,
+    options.maxItems ?? 8
+  );
+
+  let addedCount = 0;
+  let skippedCount = 0;
+
+  for (const post of posts) {
+    const extracted = await extractOpinionFromText(post.rawContent, {
+      url: post.sourceUrl,
+      title: post.title,
+      author: post.author,
+      platform: post.platform,
+      ipoName: row.name,
+    });
+
+    const res = await addOpinionToIpo(row.id, {
+      author: post.author,
+      platform: post.platform,
+      followersText: post.followersText,
+      profileUrl: post.sourceUrl,
+      stance: extracted.stance,
+      title: post.title,
+      summary: extracted.summary,
+      quote: extracted.quote,
+      sourceUrl: post.sourceUrl,
+      aiExtractNote: extracted.aiExtractNote,
+      publishedAt: post.publishedAt,
+      skipDuplicateUrl: true,
+      skipRecalc: true,
+    });
+
+    if (res.skipped) skippedCount++;
+    else addedCount++;
+  }
+
+  const item = await recalculateAndSaveIpo(row.id);
+  return {
+    item,
+    crawledCount: posts.length,
+    addedCount,
+    skippedCount,
+  };
+}
+
+export function buildRealDataRedFlags(
+  profile: RealIpoFullProfile,
+  opts?: { hasGreenshoe?: boolean; cornerstonePct?: number }
+): RedFlagItem[] {
+  const flags: RedFlagItem[] = [];
+  const fins = profile.financials;
+  if (fins.length >= 2) {
+    const first = fins[0];
+    const last = fins[fins.length - 1];
+    const yrs = Math.max(1, fins.length - 1);
+    const cagr =
+      first.revenue > 0 && last.revenue > 0
+        ? (Math.pow(last.revenue / first.revenue, 1 / yrs) - 1) * 100
+        : 0;
+
+    if (last.netProfit > 0) {
+      flags.push({
+        level: "success",
+        title: `近${fins.length}年持续盈利（${last.period} 净利 ${last.netProfit} ${profile.financialUnit}）`,
+        desc: `营收由 ${first.period} 年的 ${first.revenue} 增至 ${last.period} 年的 ${last.revenue} ${profile.financialUnit}（年均复合 ${cagr >= 0 ? "+" : ""}${cagr.toFixed(1)}%）。`,
+      });
+    } else {
+      flags.push({
+        level: "error",
+        title: `报告期尚未盈利（${last.period} 股东应占溢利 ${last.netProfit} ${profile.financialUnit}）`,
+        desc: `最新年度营收 ${last.revenue} ${profile.financialUnit}，尚未跨越盈亏平衡点，上市初期对市场风险偏好与估值情绪敏感。`,
+      });
+    }
+
+    if (last.opCashFlow > 0) {
+      flags.push({
+        level: "success",
+        title: `经营性现金流为正（${last.period} 净流入 +${last.opCashFlow} ${profile.financialUnit}）`,
+        desc: "主营业务造血能力真实，经营现金流与利润质量具备支撑。",
+      });
+    } else if (last.opCashFlow < 0) {
+      flags.push({
+        level: "warning",
+        title: `经营性现金流净流出（${last.period} 为 ${last.opCashFlow} ${profile.financialUnit}）`,
+        desc: "研发或营运资金消耗偏高，需结合募资净额与在手现金评估持续造血能力。",
+      });
+    }
+  } else {
+    flags.push({
+      level: "warning",
+      title: "招股期公开财报周期数据待补充",
+      desc: "AAStocks 财报页暂未覆盖完整三年周期，可前往「数据与AI工作台」上传招股书 PDF 补全。",
+    });
+  }
+
+  if (opts?.hasGreenshoe === false) {
+    flags.push({
+      level: "warning",
+      title: "无绿鞋稳价机制（无超额配股权）",
+      desc: "上市后前 30 天缺乏稳价人二级市场护盘买单，若破发下行波动可能放大。",
+    });
+  }
+
+  if (opts?.cornerstonePct !== undefined && opts.cornerstonePct === 0) {
+    flags.push({
+      level: "warning",
+      title: "未引入基石投资者（基石占比 0%）",
+      desc: "国际配售全部为无禁售期机构筹码，筹码轻便但缺乏长线基石锁定底仓。",
+    });
+  } else if (opts?.cornerstonePct !== undefined && opts.cornerstonePct >= 30) {
+    flags.push({
+      level: "success",
+      title: `引入基石投资者（占比 ${opts.cornerstonePct}%）`,
+      desc: "基石机构具备 6 个月禁售期，有助于降低上市初期流通抛压。",
+    });
+  }
+
+  const targetPeer = profile.peers.find((p) => p.isTarget);
+  if (targetPeer?.diffText && targetPeer.diffText.includes("溢价")) {
+    flags.push({
+      level: "warning",
+      title: `相对港股同业中位数存在估值溢价（${targetPeer.diffText}）`,
+      desc: `按招股价中位数测算 ${targetPeer.metricLabel} 为 ${targetPeer.metricDisplay}，建议结合成长增速与最终定价位置评估安全边际。`,
+    });
+  } else if (targetPeer?.diffText && targetPeer.diffText.includes("折价")) {
+    flags.push({
+      level: "success",
+      title: `相对港股同业中位数具备估值折价（${targetPeer.diffText}）`,
+      desc: `按招股价中位数测算 ${targetPeer.metricLabel} 为 ${targetPeer.metricDisplay}，具备一定二级市场估值安全垫。`,
+    });
+  }
+
+  return flags.slice(0, 4);
+}
+
+/**
+ * Pull real prospectus overview, 3-year financials, sponsor track record,
+ * and live HKEX industry peer valuations from AAStocks and update D1.
+ */
+export async function syncRealProfileFromAAStocks(
+  slugOrId: string,
+  options: { useLlm?: boolean } = {}
+): Promise<{ item: SerializedIpo | null; synced: boolean; profileFound: boolean }> {
+  const row = await findIpoRow(slugOrId);
+  if (!row) return { item: null, synced: false, profileFound: false };
+
+  const profile = await fetchRealIpoFullProfile(row.slug, row.name);
+  if (!profile) {
+    return { item: await getSerializedIpo(row.id), synced: false, profileFound: false };
+  }
+
+  const db = getDb();
+  const now = Date.now();
+  const isListed = row.status === "listed";
+
+  const timeline: TimelineItem[] = [
+    { step: "开始招股", date: profile.offerStart || row.offerStart || "已启动", state: "done" },
+    {
+      step: "截止认购",
+      date: profile.offerEnd || row.offerEnd || "待定",
+      state: isListed ? "done" : "active",
+    },
+    {
+      step: "公布中签",
+      date: profile.allotmentDate || row.allotmentDate || "待定",
+      state: isListed ? "done" : "upcoming",
+    },
+    {
+      step: "暗盘交易",
+      date: profile.greyMarketDate || row.greyMarketDate || "待定",
+      state: isListed ? "done" : "upcoming",
+    },
+    {
+      step: "港交所挂牌",
+      date: profile.listingDate || row.listingDate || "待定",
+      state: isListed ? "done" : "upcoming",
+    },
+  ];
+
+  const redFlags = buildRealDataRedFlags(profile, {
+    hasGreenshoe: toBool(row.hasGreenshoe),
+    cornerstonePct: Number(row.cornerstonePct),
+  });
+
+  const stmts = [
+    db
+      .prepare(
+        `UPDATE "Ipo" SET
+          "sector" = ?, "offerStart" = ?, "offerEnd" = ?, "allotmentDate" = ?,
+          "greyMarketDate" = ?, "listingDate" = ?, "priceMin" = ?, "priceMax" = ?,
+          "lotSize" = ?, "entryFee" = ?, "raiseAmountHKD" = ?,
+          "marketCapMinHKD" = ?, "marketCapMaxHKD" = ?,
+          "sponsors" = ?, "sponsorWinRate" = ?, "prospectusUrl" = ?,
+          "oneLiner" = ?, "businessDetail" = ?, "financialUnit" = ?,
+          "timelineJson" = ?, "redFlagsJson" = ?, "updatedAt" = ?
+         WHERE "id" = ?`
+      )
+      .bind(
+        profile.sector || row.sector,
+        profile.offerStart || row.offerStart,
+        profile.offerEnd || row.offerEnd,
+        profile.allotmentDate || row.allotmentDate,
+        profile.greyMarketDate || row.greyMarketDate,
+        profile.listingDate || row.listingDate,
+        profile.priceMin || row.priceMin,
+        profile.priceMax || row.priceMax,
+        profile.lotSize || row.lotSize,
+        profile.entryFee || row.entryFee,
+        profile.raiseAmountHKD || row.raiseAmountHKD,
+        profile.marketCapMinHKD || row.marketCapMinHKD,
+        profile.marketCapMaxHKD || row.marketCapMaxHKD,
+        profile.sponsors && profile.sponsors !== "待核对保荐人"
+          ? profile.sponsors
+          : row.sponsors,
+        profile.sponsorWinRate || row.sponsorWinRate,
+        profile.prospectusUrl || row.prospectusUrl,
+        profile.oneLiner || row.oneLiner,
+        profile.businessDetail || row.businessDetail,
+        profile.financialUnit || row.financialUnit,
+        JSON.stringify(timeline),
+        JSON.stringify(redFlags),
+        now,
+        row.id
+      ),
+  ];
+
+  if (profile.financials.length > 0) {
+    stmts.push(
+      db.prepare(`DELETE FROM "IpoFinancial" WHERE "ipoId" = ?`).bind(row.id)
+    );
+    profile.financials.forEach((f, idx) => {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO "IpoFinancial" ("id", "ipoId", "period", "sortOrder", "revenue", "netProfit", "grossMargin", "opCashFlow")
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            genId(),
+            row.id,
+            f.period,
+            idx,
+            f.revenue,
+            f.netProfit,
+            f.grossMargin,
+            f.opCashFlow
+          )
+      );
+    });
+  }
+
+  if (profile.peers.length > 0) {
+    stmts.push(
+      db.prepare(`DELETE FROM "IpoPeer" WHERE "ipoId" = ?`).bind(row.id)
+    );
+    profile.peers.forEach((p, idx) => {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO "IpoPeer" ("id", "ipoId", "name", "ticker", "market", "marketCapText", "metricLabel", "metricValue", "metricDisplay", "growthText", "grossMarginText", "diffText", "isTarget", "isAnchor", "sortOrder")
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            genId(),
+            row.id,
+            p.name,
+            p.ticker ?? "",
+            p.market ?? "HKEX",
+            p.marketCapText ?? "—",
+            p.metricLabel ?? "PE(TTM)",
+            p.metricValue ?? null,
+            p.metricDisplay ?? "—",
+            p.growthText ?? "—",
+            p.grossMarginText ?? "—",
+            p.diffText ?? "",
+            p.isTarget ? 1 : 0,
+            p.isAnchor ? 1 : 0,
+            idx
+          )
+      );
+    });
+  }
+
+  await db.batch(stmts);
+  const item = await recalculateAndSaveIpo(row.id, {
+    useLlm: options.useLlm,
+    snapshotNote: "同步 AAStocks 真实招股书财报与港股同业估值并重算 AI",
+  });
+  return { item, synced: true, profileFound: true };
 }
 
 export async function deleteOpinionFromIpo(

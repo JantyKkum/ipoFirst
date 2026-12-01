@@ -299,51 +299,173 @@ function detectPlatform(url: string): string {
   if (u.includes("xueqiu.com")) return "雪球";
   if (u.includes("futunn.com")) return "富途牛牛";
   if (u.includes("weibo.com") || u.includes("weibo.cn")) return "微博";
-  if (u.includes("eastmoney.com")) return "东财股吧";
+  if (u.includes("guba.eastmoney.com")) return "东方财富财富号";
+  if (u.includes("eastmoney.com")) return "东方财富资讯";
   return "公开研报/博客";
+}
+
+function stripBoilerplate(rawText: string): string {
+  return rawText
+    .replace(/免责声明[\s\S]*$/i, "")
+    .replace(/看到这里[，,]?点个赞[\s\S]*$/i, "")
+    .replace(/您的点赞和推荐[\s\S]*$/i, "")
+    .replace(/和鱼叔一起[\s\S]*$/i, "")
+    .replace(/本文仅为[\s\S]{0,140}(?:破发可能|仅供参考|投资建议)[。！!]?/g, "")
+    .replace(/（来源：[^）]{1,40}）\s*\[点击查看原文\]/g, "")
+    .replace(/\[点击查看原文\]/g, "")
+    .replace(/\$[^$]{1,30}\$/g, " ")
+    .replace(/#[^#\s]{1,30}#?/g, " ")
+    .replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]{1,24}/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function heuristicExtractOpinion(
   rawText: string,
   meta: { url?: string; title?: string; author?: string; platform?: string }
 ): ExtractedOpinion {
-  const clean = rawText.replace(/\s+/g, " ").trim();
-  const strongBuyRe = /强烈推荐|闭眼冲|满融|上乙头|大肉签|全力申购|重仓打/i;
-  const buyRe = /建议申购|推荐申购|现金一手|摸一手|值得参与|可以打|看多|积极认购/i;
-  const avoidRe = /建议放弃|不摸|一分钱不打|坚决回避|快跑|直接pass|破发风险大|不参与|放弃申购/i;
-  const cautiousRe = /偏空|谨慎偏空|风险大于收益|估值过高不建议/i;
+  const clean = stripBoilerplate(rawText);
+  // Strip rating-scale legends like "（拿命干>满仓干>梭哈>偷鸡>放弃）" before keyword matching
+  const withoutLegend = clean.replace(
+    /[（(][^）)]{0,40}(?:>|＞)[^）)]{0,40}[）)]/g,
+    ""
+  );
+  const titleText = (meta.title || "").trim();
+  const tailText = withoutLegend.slice(Math.max(0, withoutLegend.length - 1600));
+  const verdictZone = `${titleText}。${tailText}`;
 
   let stance: StanceKey = "hold";
-  if (avoidRe.test(clean)) stance = "avoid";
-  else if (strongBuyRe.test(clean)) stance = "strong_buy";
-  else if (cautiousRe.test(clean)) stance = "cautious";
-  else if (buyRe.test(clean)) stance = "buy";
+  let matchedReason = "";
 
-  const sentences = clean
+  // 1. Check explicit HK IPO KOL rating syntax first (e.g. 郭二侠说财 / 每天打个新)
+  const explicitRatingMatch = withoutLegend.match(
+    /新股评级[是为：:\s]*([拿命干满仓干梭哈偷鸡放弃谨慎申购观望]+)/
+  );
+  const starMatches = Array.from(
+    withoutLegend.matchAll(/打新指数[：:\s]*([★☆]+(?:[-~至][★☆]+)?|\d(?:\.\d)?星)/g)
+  );
+  const lastStarRating =
+    starMatches.length > 0 ? starMatches[starMatches.length - 1][1] : null;
+
+  if (explicitRatingMatch) {
+    const val = explicitRatingMatch[1];
+    if (/拿命干|满仓干|梭哈/.test(val)) {
+      stance = "strong_buy";
+      matchedReason = `作者明确给出「${val}」高评级`;
+    } else if (/放弃/.test(val)) {
+      stance = "avoid";
+      matchedReason = `作者明确给出「${val}」评级`;
+    } else if (/偷鸡|观望|谨慎/.test(val)) {
+      stance = "hold";
+      matchedReason = `作者明确给出「${val}」轻仓博弈评级`;
+    } else {
+      stance = "buy";
+      matchedReason = `作者明确给出「${val}」偏积极评级`;
+    }
+  } else if (lastStarRating) {
+    if (lastStarRating.includes("★★★★★") || /4\.5|5星/.test(lastStarRating)) {
+      stance = "strong_buy";
+    } else if (
+      lastStarRating.includes("★★★★") ||
+      lastStarRating.includes("★★★-★★★★") ||
+      /3\.5|4星/.test(lastStarRating)
+    ) {
+      stance = "buy";
+    } else if (lastStarRating.includes("★★★") || /3星/.test(lastStarRating)) {
+      stance = "hold";
+    } else if (lastStarRating.includes("★★") || /2星/.test(lastStarRating)) {
+      stance = "cautious";
+    } else {
+      stance = "avoid";
+    }
+    matchedReason = `作者文末给出「打新指数：${lastStarRating}」`;
+  } else {
+    const avoidRe =
+      /建议放弃|不摸|一分钱不打|坚决回避|快跑|直接pass|破发风险大|不参与|放弃申购|放弃治疗|坚决不打|不申购/i;
+    const strongBuyRe =
+      /强烈推荐|闭眼冲|满融|上乙头|大肉签|全力申购|重仓打|无脑冲/i;
+    const explicitBuyRe =
+      /值得博一下|准备摸一下|建议申购|推荐申购|现金一手|摸一手|值得参与|可以打|积极认购|性价比十分突出|明显的估值洼地|领跑同期新股|稀缺盈利标的|难得.{0,6}两头都占|积极信号/i;
+    const holdRe =
+      /安全垫不算厚|下限还OK|上限略贵|估值并不算特别便宜|谨慎观望|可打可不打|适合情绪博弈|全员抽奖|中性区间/i;
+    const cautiousRe =
+      /偏空|谨慎偏空|风险大于收益|估值过高不建议|敢冲吗|尸体还凉|有点虚|创上市新低|跌超\d+%|机构只给了[0-3](?:\.\d+)?倍|累亏|连亏三年|赚的不是饺子钱|先分掉/i;
+
+    if (avoidRe.test(verdictZone)) {
+      stance = "avoid";
+      matchedReason = "正文/结论出现明确回避或放弃信号";
+    } else if (strongBuyRe.test(verdictZone)) {
+      stance = "strong_buy";
+      matchedReason = "正文/结论出现强烈看多申购信号";
+    } else if (explicitBuyRe.test(verdictZone)) {
+      stance = "buy";
+      matchedReason = "正文/结论偏向积极参与或估值性价比认可";
+    } else if (cautiousRe.test(verdictZone)) {
+      stance = "cautious";
+      matchedReason = "正文/结论重点提示估值、机构冷淡或行业破发风险";
+    } else if (holdRe.test(verdictZone)) {
+      stance = "hold";
+      matchedReason = "正文/结论认为具备博弈题材但安全垫偏薄，建议中性观望";
+    } else if (/看多|亮点|增长|龙头|盈利|稀缺/.test(titleText)) {
+      stance = "buy";
+      matchedReason = "文章主基调偏正面分析基本面与赛道稀缺性";
+    } else {
+      stance = "hold";
+      matchedReason = "文章以客观拆解招股书与多空权衡为主";
+    }
+  }
+
+  const isNoiseSentence = (s: string) =>
+    /免责声明|不构成|投资建议|点个赞|风险自担|甲乙组甲乙中签率|一、招股信息|二、公司概况|基本情况：|数据来源：招股书|最终解释权/.test(
+      s
+    );
+
+  const sentences = withoutLegend
     .split(/[。！？!\n]/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 10 && s.length <= 120);
+    .filter((s) => s.length >= 16 && s.length <= 130 && !isNoiseSentence(s));
 
-  const summary =
-    sentences.length >= 2
-      ? sentences.slice(0, 3)
-      : [clean.slice(0, 80) || "已收录公开原文观点，请点击原文链接核验细节。"];
+  const keywordRe =
+    /评级|打新指数|值得|准备摸|放弃|安全垫|估值|市盈率|PE|PS|基石|绿鞋|回拨|机制B|孖展|超购|中签率|破发|毛利|净利|亏损|门店|订单|现金流/;
 
+  const tailSentences = sentences.slice(Math.floor(sentences.length * 0.55));
+  const bestTail = tailSentences.filter((s) => keywordRe.test(s));
+  const bestAny = sentences.filter((s) => keywordRe.test(s));
+
+  // Quote prioritizes explicit conclusion sentence from the tail
   const quoteSentence =
-    sentences.find((s) => /申购|放弃|估值|基石|回拨|乙头|现金|暗盘|破发/.test(s)) ||
+    bestTail.find((s) =>
+      /评级|打新指数|值得|准备摸|安全垫|下限|上限|估值|敢冲吗|建议|总结|综合来看|偷鸡/.test(s)
+    ) ||
+    bestTail[bestTail.length - 1] ||
+    bestAny[bestAny.length - 1] ||
     sentences[0] ||
-    clean.slice(0, 90);
+    clean.slice(0, 100);
+
+  // Build 3 diverse, non-duplicate analytical bullets
+  const summarySet: string[] = [];
+  const pool = [...bestAny.slice(0, 2), ...bestTail.slice(-3), ...sentences.slice(0, 3)];
+  for (const s of pool) {
+    if (summarySet.length >= 3) break;
+    if (s.length < 18) continue;
+    if (summarySet.some((ex) => ex.slice(0, 16) === s.slice(0, 16))) continue;
+    summarySet.push(s);
+  }
+  const summary =
+    summarySet.length > 0
+      ? summarySet
+      : [clean.slice(0, 90) || "已收录公开原文观点，请点击原文链接核验细节。"];
 
   const stanceLabel = STANCE_META[stance].label;
   return {
     author: meta.author || "公开大V作者",
     platform: meta.platform || detectPlatform(meta.url || ""),
-    title: meta.title || clean.slice(0, 36) || "港股新股观点点评",
+    title: meta.title || clean.slice(0, 38) || "港股新股观点点评",
     stance,
     stanceLabel,
     summary,
     quote: `“${quoteSentence}”`,
-    aiExtractNote: `规则引擎基于正文关键词匹配完成初筛，归类为「${stanceLabel}」（配置 OpenAI 兼容 API 后可启用深度语义提炼）。`,
+    aiExtractNote: `${matchedReason}，标准化归类为「${stanceLabel}」（支持点击查看原文核验）。`,
     usedLlm: false,
   };
 }
@@ -352,6 +474,12 @@ export async function extractOpinionFromText(
   rawText: string,
   meta: { url?: string; title?: string; author?: string; platform?: string; ipoName?: string }
 ): Promise<ExtractedOpinion> {
+  const cleanedForLlm = stripBoilerplate(rawText);
+  const llmExcerpt =
+    cleanedForLlm.length > 5200
+      ? `${cleanedForLlm.slice(0, 2500)}\n...\n${cleanedForLlm.slice(-2600)}`
+      : cleanedForLlm;
+
   try {
     const res = await callOpenAiJson<{
       author?: string;
@@ -362,21 +490,22 @@ export async function extractOpinionFromText(
       quote: string;
       aiExtractNote: string;
     }>(
-      `你是港股打新舆情结构化抽取助手。根据提供的公开文章正文与元信息，提取作者对目标新股的明确打新立场与核心论据。
+      `你是港股打新舆情结构化抽取助手。根据提供的公开文章正文（含开头与结尾结论）与元信息，提取作者对目标新股的明确打新立场与核心论据。
+注意：不要被文章括号里的评级图例（如“拿命干>满仓干>梭哈>偷鸡>放弃”）误导，应以作者针对本股给出的最终结论为准。
 立场 stance 必须严格五选一：
-- "strong_buy": 强烈推荐（满融/乙头/重仓/强烈看好）
-- "buy": 建议申购（推荐申购/现金多户摸/偏积极参与）
-- "hold": 谨慎观望（中性/视定价决定/可打可不打）
-- "cautious": 谨慎偏空（偏向不参与但未绝对否定）
-- "avoid": 建议放弃（明确不打/破发风险高/回避）
+- "strong_buy": 强烈推荐（满融/乙头/重仓/强烈看好/拿命干/满仓干/梭哈/4.5-5星）
+- "buy": 建议申购（推荐申购/现金一手/值得博一下/准备摸一下/3.5-4星/偏积极参与）
+- "hold": 谨慎观望（中性/偷鸡/安全垫不算厚/下限OK上限略贵/视定价决定/3星）
+- "cautious": 谨慎偏空（偏向不参与/重点预警估值与破发风险/2星）
+- "avoid": 建议放弃（明确不打/破发风险高/回避/放弃/1星）
 
 仅返回合法 JSON：
 {
   "author": "作者名（如正文未提则保留原值或写 公开博主）",
-  "platform": "微信公众号/雪球/富途牛牛/微博/东财股吧/券商研报 之一",
-  "title": "文章标题（35字以内）",
+  "platform": "东方财富财富号/微信公众号/雪球/富途牛牛/微博/财经媒体专栏/券商研报 之一",
+  "title": "文章标题（38字以内）",
   "stance": "strong_buy|buy|hold|cautious|avoid",
-  "summary": ["核心论据1（25-45字）", "核心论据2", "核心论据3"],
+  "summary": ["核心论据1（25-50字）", "核心论据2", "核心论据3"],
   "quote": "摘录原文最具代表性的一句原话（带双引号）",
   "aiExtractNote": "一句话说明为何将该文映射为该立场，便于用户溯源核验"
 }`,
@@ -384,8 +513,8 @@ export async function extractOpinionFromText(
 原始链接：${meta.url || "手工粘贴文本"}
 预设标题：${meta.title || ""}
 预设作者：${meta.author || ""}
-正文内容（截断前5000字）：
-${rawText.slice(0, 5000)}`,
+正文内容（已保留首尾核心结论）：
+${llmExcerpt}`,
       0.1
     );
 

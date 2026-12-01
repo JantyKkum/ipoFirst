@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { fetchFreeHkIpoList } from "@/lib/market-data";
 import {
+  fetchFreeHkIpoList,
+  fetchRealIpoFullProfile,
+} from "@/lib/market-data";
+import {
+  buildRealDataRedFlags,
+  crawlAndSaveRealOpinions,
   createIpoInDb,
   findIpoRow,
   getExistingIpoCodeSet,
@@ -45,20 +50,36 @@ export async function POST(request: NextRequest) {
       entryFee?: number;
       offerStart?: string;
       offerEnd?: string;
+      greyMarketDate?: string;
       listingDate?: string;
+      marginAmountHKD?: number | null;
       oversubscribed?: number | null;
+      oneLotWinRate?: number | null;
+      cornerstonePct?: number | null;
+      hasGreenshoe?: boolean;
+      greenshoeDesc?: string;
+      mechanismType?: "A" | "B" | "legacy";
+      mechanismDesc?: string;
+      clawbackEstPct?: number | null;
+      clawbackDesc?: string;
+      greyMarketReturnPct?: number | null;
       firstDayReturnPct?: number | null;
       status?: "open" | "upcoming" | "listed";
+      crawlOpinions?: boolean;
     };
 
     if (!body.code || !body.name) {
       return NextResponse.json({ error: "缺少股票代码或名称" }, { status: 400 });
     }
 
-    const exists = await findIpoRow(body.slug || body.code);
+    const slug = (body.slug || body.code.replace(".HK", "")).padStart(5, "0");
+    const exists = await findIpoRow(slug);
     if (exists) {
-      return NextResponse.json({ error: `${body.code} 已在本地库中` }, { status: 409 });
+      return NextResponse.json({ error: `${body.code} 已在数据库中` }, { status: 409 });
     }
+
+    // Pull full real prospectus overview, 3-year financials, sponsors & HKEX peer table from AAStocks
+    const profile = await fetchRealIpoFullProfile(slug, body.name);
 
     const status = body.status || "open";
     const statusLabelMap: Record<string, string> = {
@@ -66,69 +87,160 @@ export async function POST(request: NextRequest) {
       upcoming: "待招股",
       listed: "已上市复盘",
     };
-    const priceMin = Number(body.priceMin || body.issuePrice || 10);
-    const priceMax = Number(body.priceMax || body.issuePrice || priceMin);
-    const lotSize = Number(body.lotSize || 200);
-    const entryFee = Number(body.entryFee || Math.round(priceMax * lotSize * 1.01007));
 
-    const item = await createIpoInDb(
+    const priceMin = Number(
+      profile?.priceMin || body.priceMin || body.issuePrice || 10
+    );
+    const priceMax = Number(
+      profile?.priceMax || body.priceMax || body.issuePrice || priceMin
+    );
+    const lotSize = Number(profile?.lotSize || body.lotSize || 100);
+    const entryFee = Number(
+      body.entryFee ||
+        profile?.entryFee ||
+        Math.round(priceMax * lotSize * 1.01007)
+    );
+
+    const mechanismType = body.mechanismType || profile?.mechanismType || "A";
+    const clawbackEstPct =
+      body.clawbackEstPct ?? profile?.clawbackEstPct ?? 10;
+    const mechanismDesc =
+      body.mechanismDesc ||
+      profile?.mechanismDesc ||
+      (mechanismType === "B"
+        ? `机制B（固定公开发售 ${clawbackEstPct}%，无回拨）`
+        : `机制A（公开回拨上限 ${clawbackEstPct}%）`);
+    const clawbackDesc =
+      body.clawbackDesc ||
+      profile?.clawbackDesc ||
+      (mechanismType === "B" ? `固定 ${clawbackEstPct}%（无强制回拨）` : `${clawbackEstPct}%`);
+
+    const hasGreenshoe = body.hasGreenshoe ?? true;
+    const greenshoeDesc =
+      body.greenshoeDesc ||
+      (hasGreenshoe ? "有（15%超额配股权）" : "无绿鞋");
+    const cornerstonePct = body.cornerstonePct ?? 0;
+
+    const offerStart = profile?.offerStart || body.offerStart || "";
+    const offerEnd = profile?.offerEnd || body.offerEnd || "";
+    const allotmentDate = profile?.allotmentDate || "";
+    const greyMarketDate = profile?.greyMarketDate || body.greyMarketDate || "";
+    const listingDate = profile?.listingDate || body.listingDate || "";
+
+    const redFlags = profile
+      ? buildRealDataRedFlags(profile, { hasGreenshoe, cornerstonePct })
+      : [
+          {
+            level: "warning" as const,
+            title: "来自 AAStocks 公开日历同步",
+            desc: "可点击「同步AAStocks财报」或上传招股书 PDF 补全财报与基石细节。",
+          },
+        ];
+
+    const created = await createIpoInDb(
       {
-        code: body.code,
-        slug: body.slug,
+        code: `${slug}.HK`,
+        slug,
         name: body.name,
         enName: "",
-        sector: body.industry || "港股新股",
+        sector: profile?.sector || body.industry || "港股新股",
         status,
         statusLabel: statusLabelMap[status] || "招股中",
-        offerStart: body.offerStart || "",
-        offerEnd: body.offerEnd || "",
-        listingDate: body.listingDate || "",
+        offerStart,
+        offerEnd,
+        allotmentDate,
+        greyMarketDate,
+        listingDate,
         priceMin,
         priceMax,
-        finalPrice: body.issuePrice ?? null,
+        finalPrice: body.issuePrice ?? (priceMin === priceMax ? priceMin : null),
         lotSize,
         entryFee,
-        raiseAmountHKD: 8.0,
-        marketCapMinHKD: 45.0,
-        marketCapMaxHKD: 55.0,
-        mechanismType: "A",
-        mechanismDesc: "机制A（待核对招股书回拨细则）",
-        oversubscribed: body.oversubscribed ?? 5.0,
-        clawbackEstPct: 10,
-        clawbackDesc: "待核对",
-        oneLotWinRate: 25,
-        cornerstonePct: 30,
-        hasGreenshoe: true,
-        greenshoeDesc: "有（待核对）",
-        sponsors: "待补充保荐人",
-        sponsorWinRate: 65,
+        raiseAmountHKD: profile?.raiseAmountHKD || 4.0,
+        marketCapMinHKD: profile?.marketCapMinHKD || 30.0,
+        marketCapMaxHKD: profile?.marketCapMaxHKD || 35.0,
+        mechanismType,
+        mechanismDesc,
+        marginAmountHKD: body.marginAmountHKD ?? 0,
+        oversubscribed: body.oversubscribed ?? 1,
+        clawbackEstPct,
+        clawbackDesc,
+        oneLotWinRate: body.oneLotWinRate ?? 15,
+        cornerstonePct,
+        hasGreenshoe,
+        greenshoeDesc,
+        oldSharesPct: 0,
+        sponsors: profile?.sponsors || "待核对保荐人",
+        sponsorWinRate: profile?.sponsorWinRate || 70,
+        prospectusUrl:
+          profile?.prospectusUrl ||
+          `https://www.aastocks.com/sc/stocks/market/ipo/upcomingipo/company-summary?symbol=${slug}`,
+        oneLiner:
+          profile?.oneLiner ||
+          `${body.name}（${slug}.HK）所属 ${body.industry || "港股新股"} 赛道，数据同步自 AAStocks 港股新股中心。`,
+        businessDetail: profile?.businessDetail || "",
+        financialUnit: profile?.financialUnit || "亿元人民币",
         firstDayReturnPct: body.firstDayReturnPct ?? null,
-        oneLiner: `${body.name}（${body.code}）来自 AAStocks 免费港股新股频道同步，所属行业：${body.industry || "港股新股"}。建议在后台上传招股书 PDF 一键补全财报与基石信息。`,
+        financials: profile?.financials || [],
+        peers: profile?.peers || [],
         timeline: [
-          { step: "开始招股", date: body.offerStart || "待定", state: "done" },
+          { step: "开始招股", date: offerStart || "已启动", state: "done" },
           {
             step: "截止认购",
-            date: body.offerEnd || "待定",
+            date: offerEnd || "待定",
             state: status === "open" ? "active" : "done",
           },
           {
+            step: "公布中签",
+            date: allotmentDate || "待定",
+            state: status === "listed" ? "done" : "upcoming",
+          },
+          {
+            step: "暗盘交易",
+            date: greyMarketDate || "待定",
+            state: status === "listed" ? "done" : "upcoming",
+          },
+          {
             step: "港交所挂牌",
-            date: body.listingDate || "待定",
+            date: listingDate || "待定",
             state: status === "listed" ? "done" : "upcoming",
           },
         ],
-        redFlags: [
-          {
-            level: "warning",
-            title: "来自公开日历自动导入",
-            desc: "请在后台补充招股书财报、可比同行估值与基石比例，以获得最精准的 AI 6维独立评级。",
-          },
-        ],
+        redFlags,
       },
-      { snapshotNote: "从免费港股新股中心一键导入并初始化评分" }
+      {
+        snapshotNote: profile
+          ? "同步 AAStocks 真实招股书财报、港股同业估值并初始化 AI 评分"
+          : "从免费港股新股中心导入并初始化评分",
+      }
     );
 
-    return NextResponse.json({ item }, { status: 201 });
+    // Immediately crawl real public KOL opinions from EastMoney 财富号 & 财经媒体专栏
+    let finalItem = created;
+    let crawledCount = 0;
+    let addedCount = 0;
+    if (body.crawlOpinions !== false) {
+      try {
+        const crawlRes = await crawlAndSaveRealOpinions(created.id, {
+          maxItems: 8,
+        });
+        if (crawlRes.item) finalItem = crawlRes.item;
+        crawledCount = crawlRes.crawledCount;
+        addedCount = crawlRes.addedCount;
+      } catch (crawlErr) {
+        console.warn("[sync-free-ipos crawl opinions warn]", crawlErr);
+      }
+    }
+
+    return NextResponse.json(
+      {
+        item: finalItem,
+        profileSynced: Boolean(profile),
+        crawledCount,
+        addedCount,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     console.error("POST /api/tools/sync-free-ipos error:", err);
     return NextResponse.json(

@@ -56,6 +56,39 @@ export function AdminStudioClient({
   const [opRawText, setOpRawText] = useState("");
   const [opParsing, setOpParsing] = useState(false);
   const [opSaving, setOpSaving] = useState(false);
+  const [opCrawling, setOpCrawling] = useState(false);
+
+  async function handleAutoCrawlOpinions() {
+    if (!opIpoSlug) {
+      notify("error", "请先选择要抓取大V观点的港股新股");
+      return;
+    }
+    setOpCrawling(true);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/ipos/${opIpoSlug}/crawl-opinions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ maxItems: 8 }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        crawledCount?: number;
+        addedCount?: number;
+        skippedCount?: number;
+      };
+      if (!res.ok) throw new Error(data.error || "自动抓取失败");
+      await reloadIpos();
+      notify(
+        "success",
+        `已自动抓取 ${data.crawledCount ?? 0} 篇公开大V与专栏观点（新增 ${data.addedCount ?? 0} 篇，去重跳过 ${data.skippedCount ?? 0} 篇），共识与分歧预警已更新！`
+      );
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : "自动抓取失败");
+    } finally {
+      setOpCrawling(false);
+    }
+  }
 
   const [opAuthor, setOpAuthor] = useState("");
   const [opPlatform, setOpPlatform] = useState("雪球");
@@ -212,7 +245,12 @@ export function AdminStudioClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(c),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as {
+        error?: string;
+        profileSynced?: boolean;
+        crawledCount?: number;
+        addedCount?: number;
+      };
       if (!res.ok) throw new Error(data.error || "导入失败");
       await reloadIpos();
       setFreeList((prev) =>
@@ -220,7 +258,12 @@ export function AdminStudioClient({
           x.code === c.code ? { ...x, alreadyImported: true } : x
         )
       );
-      notify("success", `已导入 ${c.name} (${c.code}) 并完成初始 AI 量化评分！`);
+      notify(
+        "success",
+        `已导入 ${c.name} (${c.code})：${
+          data.profileSynced ? "已同步真实财报与港股同业估值，" : ""
+        }自动抓取 ${data.addedCount ?? 0} 篇公开大V观点并完成 AI 量化评分！`
+      );
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "导入失败");
     } finally {
@@ -465,7 +508,7 @@ export function AdminStudioClient({
       if (action === "save") {
         setLlmConfigured(Boolean(data.configured));
         if (data.apiKeyMasked) setLlmApiKey(data.apiKeyMasked);
-        notify("success", "OpenAI 兼容接口配置已保存至本地 SQLite，立即生效！");
+        notify("success", "OpenAI 兼容接口配置已保存至 Cloudflare D1 数据库，立即生效！");
       } else {
         notify(data.ok ? "success" : "error", data.message || "测试完成");
       }
@@ -586,6 +629,36 @@ export function AdminStudioClient({
                 ))}
               </select>
             </label>
+
+            <div
+              className="p-3 rounded-lg border surface-subtle space-y-2"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <div className="font-semibold">全自动抓取公开大V专栏（推荐）</div>
+              <p style={{ color: "var(--muted)" }} className="leading-relaxed">
+                直接从东方财富财富号大V专栏与公开财经资讯自动抓取该新股最新文章、提炼五档立场并附带真实原文链接。
+              </p>
+              <button
+                onClick={handleAutoCrawlOpinions}
+                disabled={opCrawling}
+                className="w-full py-2 rounded-lg font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer hover:opacity-90 disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--success)",
+                  color: "#ffffff",
+                }}
+              >
+                {opCrawling ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-4 h-4" />
+                )}
+                <span>
+                  {opCrawling
+                    ? "正在抓取真实大V观点..."
+                    : "一键抓取该股最新真实大V观点（财富号+资讯）"}
+                </span>
+              </button>
+            </div>
 
             <label className="block space-y-1">
               <span style={{ color: "var(--muted)" }}>
@@ -802,7 +875,7 @@ export function AdminStudioClient({
             <div>
               <h2 className="text-sm font-bold">免费公开港股新股中心同步（AAStocks 阿思达克公开源）</h2>
               <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-                无需付费行情 API，一键拉取港交所最新招股及近期上市新股，勾选导入本地 SQLite 库
+                无需付费行情 API，一键拉取港交所最新招股及近期上市新股，导入时自动同步真实招股财报、港股同业估值及公开大V专栏观点
               </p>
             </div>
             <button
@@ -1372,7 +1445,7 @@ export function AdminStudioClient({
             </label>
 
             <label className="block space-y-1">
-              <span style={{ color: "var(--muted)" }}>API Key（仅保存在本地 SQLite，不会上传第三方）</span>
+              <span style={{ color: "var(--muted)" }}>API Key（仅保存在你的私有 Cloudflare D1 数据库中，不会上传第三方）</span>
               <input
                 type="password"
                 value={llmApiKey}

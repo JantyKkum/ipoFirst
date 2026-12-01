@@ -34,10 +34,10 @@ export function Navbar() {
   const navItems = [
     { href: "/", label: "新股雷达", icon: Compass, active: pathname === "/" },
     {
-      href: "/ipo/02688",
+      href: "/ipo",
       label: "个股决策台",
       icon: BarChart3,
-      active: pathname.startsWith("/ipo/"),
+      active: pathname.startsWith("/ipo"),
     },
     {
       href: "/methodology",
