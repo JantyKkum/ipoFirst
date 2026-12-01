@@ -315,6 +315,8 @@ function stripBoilerplate(rawText: string): string {
     .replace(/本文仅为[\s\S]{0,140}(?:破发可能|仅供参考|投资建议)[。！!]?/g, "")
     .replace(/（来源：[^）]{1,40}）\s*\[点击查看原文\]/g, "")
     .replace(/\[点击查看原文\]/g, "")
+    .replace(/邀您观看[：:]?/g, "")
+    .replace(/追加内容\s*本文作者可以追加内容哦/g, "")
     .replace(/\$[^$]{1,30}\$/g, " ")
     .replace(/#[^#\s]{1,30}#?/g, " ")
     .replace(/@[\u4e00-\u9fa5A-Za-z0-9_-]{1,24}/g, " ")
@@ -339,9 +341,12 @@ function heuristicExtractOpinion(
   let stance: StanceKey = "hold";
   let matchedReason = "";
 
-  // 1. Check explicit HK IPO KOL rating syntax first (e.g. 郭二侠说财 / 每天打个新)
+  // 1. Check explicit HK IPO KOL rating syntax first (e.g. 郭二侠说财 / 龙龟投资 / 每天打个新)
   const explicitRatingMatch = withoutLegend.match(
     /新股评级[是为：:\s]*([拿命干满仓干梭哈偷鸡放弃谨慎申购观望]+)/
+  );
+  const longguiMatch = withoutLegend.match(
+    /龙龟评级[是为：:\s]*(深红|浅红|红|白|浅绿|绿)/
   );
   const starMatches = Array.from(
     withoutLegend.matchAll(/打新指数[：:\s]*([★☆]+(?:[-~至][★☆]+)?|\d(?:\.\d)?星)/g)
@@ -364,6 +369,21 @@ function heuristicExtractOpinion(
       stance = "buy";
       matchedReason = `作者明确给出「${val}」偏积极评级`;
     }
+  } else if (longguiMatch) {
+    const color = longguiMatch[1];
+    if (color === "深红") {
+      stance = "strong_buy";
+      matchedReason = `作者给出「龙龟评级：${color}」（积极申购）`;
+    } else if (color === "红" || color === "浅红") {
+      stance = "buy";
+      matchedReason = `作者给出「龙龟评级：${color}」（偏积极申购）`;
+    } else if (color === "白") {
+      stance = "hold";
+      matchedReason = `作者给出「龙龟评级：${color}」（中性拼运气）`;
+    } else {
+      stance = "avoid";
+      matchedReason = `作者给出「龙龟评级：${color}」（建议放弃）`;
+    }
   } else if (lastStarRating) {
     if (lastStarRating.includes("★★★★★") || /4\.5|5星/.test(lastStarRating)) {
       stance = "strong_buy";
@@ -383,15 +403,15 @@ function heuristicExtractOpinion(
     matchedReason = `作者文末给出「打新指数：${lastStarRating}」`;
   } else {
     const avoidRe =
-      /建议放弃|不摸|一分钱不打|坚决回避|快跑|直接pass|破发风险大|不参与|放弃申购|放弃治疗|坚决不打|不申购/i;
+      /建议放弃|一分钱不打|坚决回避|直接pass|破发风险大|放弃申购|放弃治疗|坚决不打|不申购|彻底放弃/i;
     const strongBuyRe =
       /强烈推荐|闭眼冲|满融|上乙头|大肉签|全力申购|重仓打|无脑冲/i;
     const explicitBuyRe =
-      /值得博一下|准备摸一下|建议申购|推荐申购|现金一手|摸一手|值得参与|可以打|积极认购|性价比十分突出|明显的估值洼地|领跑同期新股|稀缺盈利标的|难得.{0,6}两头都占|积极信号/i;
+      /值得博一下|值得博弈|准备摸一下|建议申购|推荐申购|现金一手|摸一手|值得参与|可以打|积极认购|性价比十分突出|明显的估值洼地|领跑同期新股|稀缺盈利标的|难得.{0,6}两头都占|诚意满满|积极信号|定价留出的余地/i;
     const holdRe =
       /安全垫不算厚|下限还OK|上限略贵|估值并不算特别便宜|谨慎观望|可打可不打|适合情绪博弈|全员抽奖|中性区间/i;
     const cautiousRe =
-      /偏空|谨慎偏空|风险大于收益|估值过高不建议|敢冲吗|尸体还凉|有点虚|创上市新低|跌超\d+%|机构只给了[0-3](?:\.\d+)?倍|累亏|连亏三年|赚的不是饺子钱|先分掉/i;
+      /偏空|谨慎偏空|风险大于收益|估值过高不建议|敢冲吗|尸体还凉|有点虚|创上市新低|跌超\d+%|跌逾两成|首日大跌|机构只给了[0-3](?:\.\d+)?倍|累亏|连亏三年|赚的不是饺子钱|先分掉|单店经营效率呈下降/i;
 
     if (avoidRe.test(verdictZone)) {
       stance = "avoid";

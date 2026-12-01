@@ -1024,13 +1024,18 @@ export async function crawlRealPublicOpinions(
     ),
   ]);
 
-  // Sort by KOL authority & analytical relevance, max 1 article per author for genuine multi-perspective diversity
+  // Sort by KOL authority & analytical relevance, dedupe by author AND syndicated title prefix
   candidates.sort((a, b) => b.priority - a.priority);
   const picked: typeof candidates = [];
   const seenAuthor = new Set<string>();
+  const seenTitleNorm = new Set<string>();
   for (const c of candidates) {
-    if (seenAuthor.has(c.author)) continue;
+    const normTitle = c.title.replace(/[\s【】\[\]()（）|｜丨：:，,。！？!]/g, "").slice(0, 14);
+    if (seenAuthor.has(c.author) || (normTitle.length >= 8 && seenTitleNorm.has(normTitle))) {
+      continue;
+    }
     seenAuthor.add(c.author);
+    if (normTitle.length >= 8) seenTitleNorm.add(normTitle);
     picked.push(c);
     if (picked.length >= maxItems) break;
   }
@@ -1061,12 +1066,18 @@ export async function crawlRealPublicOpinions(
         }
       }
       const raw = (body || c.title).trim();
+      // Skip video-only stubs that have no readable text body
+      if (
+        raw.length < 40 ||
+        (raw.includes("邀您观看") && raw.includes("追加内容") && raw.length < 180)
+      ) {
+        return null;
+      }
       // Preserve both opening facts and closing verdict for long KOL articles
       const cleanBody =
         raw.length > 6500
           ? `${raw.slice(0, 3200)}\n...\n${raw.slice(-3200)}`
           : raw;
-      if (cleanBody.length < 15) return null;
 
       return {
         author: c.author,
