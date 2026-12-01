@@ -850,8 +850,10 @@ export async function fetchRealIpoFullProfile(
 
 /**
  * Crawl REAL public KOL & finance column opinions for a specific HKEX IPO
- * from EastMoney 财富号大V专栏 (guba.eastmoney.com type=20) + EastMoney 公开资讯搜索.
- * Strictly filters by target stock name/code so cross-tagged posts are never mis-attributed.
+ * via EastMoney's open public search API (type=article for 东方财富财富号大V专栏
+ * + type=cmsArticleWebOld for 主流财经媒体专栏), then fetch full article bodies
+ * from caifuhao.eastmoney.com / finance.eastmoney.com (no login, no CAPTCHA,
+ * verified working from Cloudflare Workers edge IPs).
  */
 export async function crawlRealPublicOpinions(
   slug: string,
@@ -860,15 +862,18 @@ export async function crawlRealPublicOpinions(
 ): Promise<CrawledKolPost[]> {
   const sym = slug.replace(".HK", "").padStart(5, "0");
   const shortNum = String(Number(sym)); // e.g. "977" for "00977"
-  const baseName = ipoName.replace(/-B|-W|－Ｂ|－Ｗ|控股|科技|集团|股份/g, "").trim();
+  const baseName = ipoName
+    .replace(/-B|-W|－Ｂ|－Ｗ|控股|集团|股份/g, "")
+    .trim();
   const shortKey = baseName.slice(0, Math.min(3, baseName.length));
   const twoCharKey = baseName.slice(0, 2);
 
   const isRelevantTitle = (title: string): boolean => {
-    if (!title || title.length < 8) return false;
-    // Multi-stock news digests ("港股公告掘金 | 其他公司...") must mention target stock near the start
-    const isRoundup = /^(?:港股公告掘金|公告掘金|港股异动|每日港股)/.test(title);
-    const scope = isRoundup ? title.slice(0, 34) : title;
+    if (!title || title.length < 6) return false;
+    const isRoundup = /^(?:港股公告掘金|公告掘金|港股异动|每日港股|港股IPO早播报|港股IPO周报)/.test(
+      title
+    );
+    const scope = isRoundup ? title.slice(0, 42) : title;
     return (
       scope.includes(baseName) ||
       (shortKey.length >= 2 && scope.includes(shortKey)) ||
@@ -884,128 +889,142 @@ export async function crawlRealPublicOpinions(
     title: string;
     sourceUrl: string;
     publishedAt: string;
-    clicks: number;
-    previewText?: string;
+    previewText: string;
     priority: number;
   }[] = [];
   const seenUrls = new Set<string>();
 
-  // 1. EastMoney 财富号大V专栏 & 股吧热门讨论
-  try {
-    const gubaHtml = await fetchHtmlSafe(`https://guba.eastmoney.com/list,hk${sym}.html`, 10000);
-    const match = gubaHtml.match(/var\s+article_list\s*=\s*(\{[\s\S]*?\});/);
-    if (match) {
-      const parsed = JSON.parse(match[1]) as {
-        re?: Array<{
-          post_id: number | string;
-          user_nickname?: string;
-          post_title?: string;
-          post_publish_time?: string;
-          post_click_count?: number;
-          post_type?: number;
-        }>;
-      };
-      const rows = parsed.re || [];
-      for (const a of rows) {
-        const title = (a.post_title || "").trim();
-        const author = (a.user_nickname || "").trim();
-        if (!title || !author) continue;
-        // Skip official automated stock-news bots & irrelevant cross-tags
-        if (author.endsWith("资讯") || author.includes("公告")) continue;
-        if (!isRelevantTitle(title)) continue;
-        const isKolColumn = a.post_type === 20;
-        const clicks = Number(a.post_click_count || 0);
-        if (!isKolColumn && (title.length < 14 || clicks < 15)) continue;
-
-        const url = `https://guba.eastmoney.com/news,hk${sym},${a.post_id}.html`;
-        if (seenUrls.has(url)) continue;
-        seenUrls.add(url);
-
-        const isIndependentIpoKol =
-          /郭二侠|小熊猫|可转债|打个新|鱼叔|老斯基|黄晓明|吴强|打新|财评|观市|观察|简科|刀笔|价值at|显微镜|蓝鲨|贝多|财源|壹度|梧桐/.test(
-            author
-          );
-        const isNewswire = /智通财经|格隆汇|财迅通|财联社/.test(author);
-        candidates.push({
-          author,
-          platform: isKolColumn ? "东方财富财富号" : "东财股吧",
-          title,
-          sourceUrl: url,
-          publishedAt: a.post_publish_time || new Date().toISOString(),
-          clicks,
-          priority:
-            (isIndependentIpoKol ? 140 : isNewswire ? 25 : 65) +
-            (isKolColumn ? 45 : 0) +
-            Math.min(40, clicks / 10),
-        });
-      }
-    }
-  } catch (err) {
-    console.warn("[crawlRealPublicOpinions guba err]", err);
-  }
-
-  // 2. EastMoney 公开媒体与专栏资讯搜索 API
-  try {
-    const param = encodeURIComponent(
-      JSON.stringify({
-        uid: "",
-        keyword: `${baseName} 港股`,
-        type: ["cmsArticleWebOld"],
-        client: "web",
-        clientType: "web",
-        clientVersion: "curr",
-        param: {
-          cmsArticleWebOld: {
+  const querySearchApi = async (
+    keyword: string,
+    types: ("article" | "cmsArticleWebOld")[],
+    pageSize: number,
+    kolBonus: number
+  ) => {
+    const paramObj: Record<string, unknown> = {
+      uid: "",
+      keyword,
+      type: types,
+      client: "web",
+      clientType: "web",
+      clientVersion: "curr",
+      param: Object.fromEntries(
+        types.map((tp) => [
+          tp,
+          {
             searchScope: "default",
             sort: "default",
             pageIndex: 1,
-            pageSize: 6,
+            pageSize,
             preTag: "",
             postTag: "",
           },
-        },
-      })
-    );
-    const searchTxt = await fetchHtmlSafe(
-      `https://search-api-web.eastmoney.com/search/jsonp?cb=cb&param=${param}`,
-      8000
-    );
-    const jsonMatch = searchTxt.match(/^cb\(([\s\S]*)\)$/);
-    if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[1]) as {
-        result?: {
-          cmsArticleWebOld?: Array<{
-            title?: string;
-            content?: string;
-            mediaName?: string;
-            date?: string;
-            url?: string;
-          }>;
-        };
+        ])
+      ),
+    };
+    const url = `https://search-api-web.eastmoney.com/search/jsonp?cb=cb&param=${encodeURIComponent(
+      JSON.stringify(paramObj)
+    )}`;
+    const txt = await fetchHtmlSafe(url, 8000);
+    const m = txt.match(/^cb\(([\s\S]*)\)$/);
+    if (!m) return;
+    const parsed = JSON.parse(m[1]) as {
+      result?: {
+        article?: Array<{
+          code?: string;
+          title?: string;
+          content?: string;
+          nickname?: string;
+          date?: string;
+          url?: string;
+        }>;
+        cmsArticleWebOld?: Array<{
+          title?: string;
+          content?: string;
+          mediaName?: string;
+          date?: string;
+          url?: string;
+        }>;
       };
-      for (const art of parsed.result?.cmsArticleWebOld || []) {
-        const title = (art.title || "").replace(/<[^>]+>/g, "").trim();
-        const url = (art.url || "").trim().replace(/^http:/, "https:");
-        const media = (art.mediaName || "财经专栏").trim();
-        if (!title || !url || !isRelevantTitle(title) || seenUrls.has(url)) continue;
-        seenUrls.add(url);
-        candidates.push({
-          author: media,
-          platform: "财经媒体专栏",
-          title,
-          sourceUrl: url,
-          publishedAt: art.date || new Date().toISOString(),
-          clicks: 200,
-          previewText: (art.content || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim(),
-          priority: 35,
-        });
-      }
-    }
-  } catch (err) {
-    console.warn("[crawlRealPublicOpinions cms err]", err);
-  }
+    };
 
-  // Sort by KOL authority / column priority, deduplicate by author (max 1 post per author for viewpoint diversity)
+    for (const a of parsed.result?.article || []) {
+      const title = (a.title || "").replace(/<[^>]+>/g, "").trim();
+      const author = (a.nickname || "").trim();
+      const rawUrl =
+        a.url ||
+        (a.code ? `https://caifuhao.eastmoney.com/news/${a.code}` : "");
+      const sourceUrl = rawUrl.trim().replace(/^http:/i, "https:");
+      if (!title || !author || !sourceUrl || seenUrls.has(sourceUrl)) continue;
+      if (author.endsWith("资讯") || author.includes("公告") || title.includes("宪章文件")) {
+        continue;
+      }
+      if (!isRelevantTitle(title)) continue;
+      seenUrls.add(sourceUrl);
+
+      const isIndependentIpoKol =
+        /郭二侠|小熊猫|可转债|打个新|鱼叔|老斯基|黄晓明|吴强|龙龟|美港探案|活报告|打新|财评|观市|观察|简科|刀笔|价值at|显微镜|蓝鲨|贝多|财源|壹度|梧桐|咏竹坊|直通IPO|小前哥|公司研究室/.test(
+          author
+        );
+      const isNewswire = /智通财经|格隆汇|财迅通|财联社|新浪财经|金融界|和讯网|东方都市网/.test(
+        author
+      );
+      const isAnalysisTitle = /打新|申购|分析|攻略|能不能打|估值|定价|破发|飙涨|暴涨|大跌|市盈率|拐点|考题|韭菜/.test(
+        title
+      );
+      candidates.push({
+        author,
+        platform: "东方财富财富号",
+        title,
+        sourceUrl,
+        publishedAt: a.date || new Date().toISOString(),
+        previewText: (a.content || "")
+          .replace(/<[^>]+>/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+        priority:
+          kolBonus +
+          (isIndependentIpoKol ? 150 : isNewswire ? 30 : 75) +
+          (isAnalysisTitle ? 40 : 0),
+      });
+    }
+
+    for (const art of parsed.result?.cmsArticleWebOld || []) {
+      const title = (art.title || "").replace(/<[^>]+>/g, "").trim();
+      const sourceUrl = (art.url || "").trim().replace(/^http:/i, "https:");
+      const media = (art.mediaName || "财经专栏").trim();
+      if (!title || !sourceUrl || seenUrls.has(sourceUrl)) continue;
+      if (!isRelevantTitle(title)) continue;
+      seenUrls.add(sourceUrl);
+
+      const isDeepMedia = /21世纪|时代周报|上海证券报|证券时报|澎湃|每日经济新闻|财华社|哈富/.test(
+        media
+      );
+      candidates.push({
+        author: media,
+        platform: "财经媒体专栏",
+        title,
+        sourceUrl,
+        publishedAt: art.date || new Date().toISOString(),
+        previewText: (art.content || "")
+          .replace(/<[^>]+>/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+        priority: isDeepMedia ? 45 : 25,
+      });
+    }
+  };
+
+  // Run 2 open JSON search queries in parallel (2 subrequests total)
+  await Promise.all([
+    querySearchApi(`${baseName} 打新`, ["article"], 12, 30).catch((err) =>
+      console.warn("[crawlRealPublicOpinions q1 err]", err)
+    ),
+    querySearchApi(baseName, ["article", "cmsArticleWebOld"], 10, 0).catch((err) =>
+      console.warn("[crawlRealPublicOpinions q2 err]", err)
+    ),
+  ]);
+
+  // Sort by KOL authority & analytical relevance, max 1 article per author for genuine multi-perspective diversity
   candidates.sort((a, b) => b.priority - a.priority);
   const picked: typeof candidates = [];
   const seenAuthor = new Set<string>();
@@ -1016,15 +1035,25 @@ export async function crawlRealPublicOpinions(
     if (picked.length >= maxItems) break;
   }
 
-  // Fetch full article text in parallel (staying well within Worker subrequest limits)
+  // Fetch full article bodies in parallel (at most maxItems <= 8 subrequests)
   const settled = await Promise.all(
     picked.map(async (c): Promise<CrawledKolPost | null> => {
       let body = c.previewText || "";
-      if (c.sourceUrl.includes("guba.eastmoney.com/news")) {
-        const html = await fetchHtmlSafe(c.sourceUrl, 7000);
-        if (html) {
+      if (
+        c.sourceUrl.includes("caifuhao.eastmoney.com/news") ||
+        c.sourceUrl.includes("eastmoney.com/a/")
+      ) {
+        const html = await fetchHtmlSafe(c.sourceUrl, 7500);
+        if (
+          html &&
+          !html.includes("身份核实") &&
+          !html.includes("页面不存在或已删除")
+        ) {
           const $ = cheerio.load(html);
-          const extracted = $(".newstext, #zwconbody, .article-body, .xeditor_content")
+          $("script, style, noscript, iframe").remove();
+          const extracted = $(
+            ".article-body, .article-content, #ContentBody, .Body, .xeditor_content, .txtinfos"
+          )
             .text()
             .replace(/\s+/g, " ")
             .trim();
@@ -1044,15 +1073,13 @@ export async function crawlRealPublicOpinions(
         platform: c.platform,
         followersText:
           c.platform === "东方财富财富号"
-            ? `财富号专栏 · ${c.clicks}阅读`
-            : c.platform === "财经媒体专栏"
-              ? "主流财经媒体"
-              : `社区热帖 · ${c.clicks}阅读`,
+            ? "东财财富号认证专栏"
+            : "主流财经媒体",
         title: c.title,
         rawContent: cleanBody,
         sourceUrl: c.sourceUrl,
         publishedAt: c.publishedAt,
-        clicks: c.clicks,
+        clicks: 0,
       };
     })
   );
@@ -1097,20 +1124,25 @@ export async function fetchWebpageArticle(url: string): Promise<{
     const title =
       $('meta[property="og:title"]').attr("content")?.trim() ||
       $("#activity-name").text().trim() ||
-      $(".article_title, .title, h1").first().text().trim() ||
-      $("title").text().trim() ||
+      $("h1, .article_title, .article-title, .title-box").first().text().trim() ||
+      $("title").text().replace(/_.*$/, "").trim() ||
       "";
 
     const author =
       $('meta[name="author"]').attr("content")?.trim() ||
-      $("#js_name, .author_name, .author, .user-name").first().text().trim() ||
+      $("#js_name, .author_name, .article-author, .author, .user-name")
+        .first()
+        .text()
+        .trim() ||
       "";
 
     const mainContainer =
-      $(".newstext, #zwconbody, .article-body, .xeditor_content").text().trim() ||
+      $(".article-body, .article-content, #ContentBody, .Body, .xeditor_content, .txtinfos")
+        .text()
+        .trim() ||
       $("#js_content").text().trim() ||
       $("article").text().trim() ||
-      $(".article-content, .post-content, main").text().trim() ||
+      $(".post-content, main").text().trim() ||
       $("body").text().trim();
 
     const cleanedText = mainContainer.replace(/\s+/g, " ").trim().slice(0, 8000);

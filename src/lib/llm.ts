@@ -299,7 +299,9 @@ function detectPlatform(url: string): string {
   if (u.includes("xueqiu.com")) return "雪球";
   if (u.includes("futunn.com")) return "富途牛牛";
   if (u.includes("weibo.com") || u.includes("weibo.cn")) return "微博";
-  if (u.includes("guba.eastmoney.com")) return "东方财富财富号";
+  if (u.includes("caifuhao.eastmoney.com") || u.includes("guba.eastmoney.com")) {
+    return "东方财富财富号";
+  }
   if (u.includes("eastmoney.com")) return "东方财富资讯";
   return "公开研报/博客";
 }
